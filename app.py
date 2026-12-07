@@ -6,14 +6,30 @@ import tempfile
 from flask import Flask, request, jsonify, send_file, after_this_request
 from google import genai
 import edge_tts
+from gtts import gTTS
 
 app = Flask(__name__)
 
 
-async def generate_khmer_tts(text: str, voice_type: str, output_audio_path: str) -> None:
+async def _run_edge_tts(text: str, voice_type: str, output_audio_path: str) -> None:
     voice = "km-KH-SreymomNeural" if voice_type == "female" else "km-KH-PisethNeural"
     communicate = edge_tts.Communicate(text, voice)
     await communicate.save(output_audio_path)
+
+
+def generate_khmer_tts(text: str, voice_type: str, output_audio_path: str) -> str:
+    # ព្យាយាមប្រើ edge_tts ជាមុនសិន
+    try:
+        asyncio.run(_run_edge_tts(text, voice_type, output_audio_path))
+        if os.path.exists(output_audio_path) and os.path.getsize(output_audio_path) > 0:
+            return "edge_tts"
+    except Exception:
+        pass
+
+    # បើ edge_tts បរាជ័យ (ដូចជាជាប់ 403 លើ Render) សូមប្តូរទៅប្រើ gTTS ភាសាខ្មែរ
+    tts = gTTS(text=text, lang="km")
+    tts.save(output_audio_path)
+    return "gtts"
 
 
 def cleanup_files(*paths: str) -> None:
@@ -93,7 +109,7 @@ def process_video():
             cleanup_files(input_video_path, khmer_audio_path, output_video_path)
             return jsonify({"error": "Gemini មិនបានបង្កើតអត្ថបទភាសាខ្មែរទេ"}), 500
 
-        asyncio.run(generate_khmer_tts(khmer_script, voice_type, khmer_audio_path))
+        generate_khmer_tts(khmer_script, voice_type, khmer_audio_path)
 
         ffmpeg_cmd = [
             "ffmpeg",
