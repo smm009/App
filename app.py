@@ -1,10 +1,12 @@
 import os
+import json
 import time
 import asyncio
 import subprocess
 import tempfile
 from flask import Flask, request, jsonify, send_file, after_this_request
 from google import genai
+from google.genai import types
 import edge_tts
 from gtts import gTTS
 
@@ -13,11 +15,11 @@ app = Flask(__name__)
 
 async def _run_edge_tts(text: str, voice_type: str, output_audio_path: str) -> None:
     voice = "km-KH-SreymomNeural" if voice_type == "female" else "km-KH-PisethNeural"
-    communicate = edge_tts.Communicate(text, voice, rate="+15%", pitch="+0Hz")
+    communicate = edge_tts.Communicate(text, voice, rate="+18%", pitch="+0Hz")
     await communicate.save(output_audio_path)
 
 
-def generate_khmer_tts(text: str, voice_type: str, output_audio_path: str) -> str:
+def generate_segment_tts(text: str, voice_type: str, output_audio_path: str) -> str:
     try:
         asyncio.run(_run_edge_tts(text, voice_type, output_audio_path))
         if os.path.exists(output_audio_path) and os.path.getsize(output_audio_path) > 0:
@@ -28,6 +30,123 @@ def generate_khmer_tts(text: str, voice_type: str, output_audio_path: str) -> st
     tts = gTTS(text=text, lang="km")
     tts.save(output_audio_path)
     return "gtts"
+
+
+def get_media_duration(file_path: str) -> float:
+    try:
+        cmd = [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            file_path,
+        ]
+        out = subprocess.check_output(cmd, stderr=subprocess.STDOUT).decode().strip()
+        return max(0.5, float(out))
+    except Exception:
+        return 3.0
+
+
+def build_synced_voiceover(segments: list, voice_type: str, total_duration: float, temp_dir: str, ts: int) -> str:
+    """
+    បង្កើត Track សំឡេងខ្មែរដែលតម្រឹមតាមពេលវេលាឈុតនីមួយៗក្នុងវីដេអូ
+    """
+    synced_wav = os.path.join(temp_dir, f"synced_khmer_{ts}.wav")
+    inputs = []
+    filter_parts = []
+    mix_labels = []
+
+    valid_idx = 0
+    for idx, seg in enumerate(segments):
+        text = (seg.get("text") or "").strip()
+        if not text:
+            continue
+
+        start_sec = float(seg.get("start", 0.0))
+        end_sec = float(seg.get("end", start_sec + 3.0))
+        if start_sec < 0:
+            start_sec = 0.0
+        if start_sec >= total_duration:
+            continue
+
+        slot_duration = max(0.8, min(end_sec, total_duration) - start_sec)
+        raw_mp3 = os.path.join(temp_dir, f"seg_{ts}_{idx}.mp3")
+        engine = generate_segment_tts(text, voice_type, raw_mp3)
+
+        # កែល្បឿនឱ្យស៊ីនឹង slot_duration បើសំឡេងវែងជាងពេលវេលាឈុត
+        seg_dur = get_media_duration(raw_mp3)
+        base_tempo = 1.20 if engine == "gtts" else 1.0
+        adjusted_dur = seg_dur / base_tempo
+
+        atempo_filters = []
+        if base_tempo != 1.0:
+            atempo_filters.append(f"atempo={base_tempo:.2f}")
+
+        if adjusted_dur > slot_duration:
+            ratio = adjusted_dur / slot_duration
+            # ពន្លឿនបន្ថែមប៉ុន្តែកុំឱ្យលឿនហួសពេក (កំណត់ max 1.5x)
+            extra_tempo = min(1.5, ratio)
+            atempo_filters.append(f"atempo={extra_tempo:.2f}")
+
+        delay_ms = int(start_sec * 1000)
+        chain = ",".join(atempo_filters) + "," if atempo_filters else ""
+        label = f"s{valid_idx}"
+        inputs.extend(["-i", raw_mp3])
+        filter_parts.append(
+            f"[{valid_idx + 1}:a]{chain}highpass=f=80,volume=2.2,adelay={delay_ms}|{delay_ms}[{label}]"
+        )
+        mix_labels.append(f"[{label}]")
+        valid_idx += 1
+
+    if not mix_labels:
+        raise RuntimeError("មិនអាចបង្កើតសំឡេងតាមឈុតវីដេអូបានទេ")
+
+    total_ms = int(total_duration * 1000)
+    filter_parts.append(
+        f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:normalize=0:dropout_transition=0,"
+        f"apad=whole_dur={total_duration:.2f},loudnorm[final_a]"
+    )
+
+    cmd = ["ffmpeg", "-y", "-i", temp_dir, *inputs]
+    # ប្រើ input វីដេអូជា index 0 ដើម្បីយករយៈពេលសរុប
+    input_video = os.path.join(temp_dir, f"input_{ts}.mp4")
+    cmd = ["ffmpeg", "-y", "-i", input_video, *inputs, "-filter_complex", ";".join(filter_parts), "-map", "[final_a]", "-t", f"{total_duration:.2f}", synced_wav]
+    subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return synced_wav
+
+
+def parse_segments_from_text(raw_text: str, total_duration: float) -> list:
+    cleaned = (raw_text or "").strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        cleaned = "\n".join(lines).strip()
+
+    try:
+        data = json.loads(cleaned)
+        if isinstance(data, list) and len(data) > 0:
+            return data
+    except Exception:
+        pass
+
+    # បើមិនមែន JSON ចែកជាប្រយោគខ្លីៗតាមពេលវេលាវីដេអូ
+    sentences = [s.strip() for s in cleaned.replace("។", ".").split(".") if s.strip()]
+    if not sentences:
+        sentences = [cleaned] if cleaned else ["សូមទស្សនាបន្ត។"]
+
+    step = total_duration / len(sentences)
+    fallback = []
+    for i, sent in enumerate(sentences):
+        start_t = round(i * step, 2)
+        end_t = round(min(total_duration, (i + 1) * step), 2)
+        fallback.append({"start": start_t, "end": end_t, "text": sent})
+    return fallback
 
 
 def cleanup_files(*paths: str) -> None:
@@ -48,7 +167,7 @@ def health_check():
 @app.route("/process-video", methods=["POST"])
 def process_video():
     input_video_path = None
-    khmer_audio_path = None
+    synced_audio_path = None
     output_video_path = None
     uploaded_video = None
     client = None
@@ -69,10 +188,10 @@ def process_video():
         temp_dir = tempfile.gettempdir()
         timestamp = int(time.time() * 1000)
         input_video_path = os.path.join(temp_dir, f"input_{timestamp}.mp4")
-        khmer_audio_path = os.path.join(temp_dir, f"audio_{timestamp}.mp3")
         output_video_path = os.path.join(temp_dir, f"output_{timestamp}.mp4")
 
         video_file.save(input_video_path)
+        total_duration = get_media_duration(input_video_path)
 
         client = genai.Client(api_key=api_key)
         uploaded_video = client.files.upload(file=input_video_path)
@@ -82,20 +201,24 @@ def process_video():
             uploaded_video = client.files.get(name=uploaded_video.name)
 
         if uploaded_video.state.name == "FAILED":
-            cleanup_files(input_video_path, khmer_audio_path, output_video_path)
+            cleanup_files(input_video_path, output_video_path)
             return jsonify({"error": "Gemini មិនអាចដំណើរការឯកសារវីដេអូនេះបានទេ"}), 500
 
         prompt = (
-            "អ្នកជាអ្នកនិយាយរៀបរាប់សាច់រឿងវីដេអូខ្លីជាភាសាខ្មែរតាមលំដាប់ឈុត និងសកម្មភាពក្នុងវីដេអូ។ "
-            "សូមសរសេរជាប្រយោគខ្លីៗ ដាច់ៗគ្នា ងាយនិយាយ និងស៊ីពេលជាមួយរយៈពេលវីដេអូ (កុំសរសេរវែងពេក)។ "
-            "ប្រើសញ្ញាវណ្ណយុត្តិដូចជា '.' និង '、' ដើម្បីឱ្យការអានមានចង្វាក់ផ្អាក និងនិយាយតាមឈុត។ "
-            "ប្រើពាក្យនិយាយរៀបរាប់រឿងធម្មតា ដូចជា៖ កំលោះនេះ、ស្រាប់តែ、ភ្លាមនោះ、ប៉ុន្តែ។ "
-            "ផ្ដល់តែអត្ថបទសម្រាប់អានប៉ុណ្ណោះ ហាមដាក់ចំណងជើង សញ្ញាផ្កាយ Emoji ឬ Markdown ឡើយ។"
+            f"វីដេអូនេះមានរយៈពេលសរុប {total_duration:.1f} វិនាទី។ "
+            "អ្នកជាអ្នកនិយាយរៀបរាប់សាច់រឿងវីដេអូខ្លីជាភាសាខ្មែរ ដោយនិយាយតាមសកម្មភាព និងការនិយាយរបស់តួអង្គក្នុងវីដេអូម្ដងមួយឈុតៗ។ "
+            "សូមបំបែកជាឈុតៗតាមពេលវេលា (start និង end ជាវិនាទី) ហើយសរសេរអត្ថបទភាសាខ្មែរខ្លីៗ ងាយនិយាយតាមវីដេអូ "
+            "ឱ្យស៊ីនឹងសកម្មភាពក្នុងវីដេអូ (មិនបាច់បកប្រែពាក្យគ្រប់ម៉ាត់ទេ តែនិយាយរៀបរាប់តាមសាច់រឿង និងការនិយាយរបស់តួអង្គឱ្យច្បាស់ និងស្វាហាប់)។ "
+            "ប្រើភាសានិយាយរៀបរាប់រឿងធម្មតា (ដូចជា៖ កំលោះនេះ ស្រាប់តែ ភ្លាមនោះ)។ "
+            "ផ្ដល់តែ JSON array នៃ object ដែលមាន key: start (number), end (number), text (string) ប៉ុណ្ណោះ។ ហាមដាក់ Markdown ឬអត្ថបទក្រៅ JSON។"
         )
 
         response = client.models.generate_content(
             model="gemini-3.5-flash-lite",
             contents=[uploaded_video, prompt],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+            ),
         )
 
         try:
@@ -104,31 +227,23 @@ def process_video():
         except Exception:
             pass
 
-        khmer_script = (response.text or "").strip()
-        if not khmer_script:
-            cleanup_files(input_video_path, khmer_audio_path, output_video_path)
-            return jsonify({"error": "Gemini មិនបានបង្កើតអត្ថបទភាសាខ្មែរទេ"}), 500
+        segments = parse_segments_from_text(response.text or "", total_duration)
+        synced_audio_path = build_synced_voiceover(segments, voice_type, total_duration, temp_dir, timestamp)
 
-        tts_engine = generate_khmer_tts(khmer_script, voice_type, khmer_audio_path)
-
-        tempo_filter = "atempo=1.18," if tts_engine == "gtts" else ""
-        audio_filter = f"{tempo_filter}highpass=f=80,volume=2.0,loudnorm"
-
+        # លុបសំឡេងដើមរបស់វីដេអូទាំងស្រុង ហើយដាក់តែសំឡេងខ្មែរដែលតម្រឹមតាមឈុតវីដេអូ
         ffmpeg_cmd = [
             "ffmpeg",
             "-y",
             "-i",
             input_video_path,
             "-i",
-            khmer_audio_path,
+            synced_audio_path,
             "-map",
             "0:v:0",
             "-map",
             "1:a:0",
             "-c:v",
             "copy",
-            "-af",
-            audio_filter,
             "-c:a",
             "aac",
             "-b:a",
@@ -140,7 +255,12 @@ def process_video():
 
         @after_this_request
         def remove_temp_files(resp):
-            cleanup_files(input_video_path, khmer_audio_path, output_video_path)
+            temp_seg_files = [
+                os.path.join(temp_dir, f)
+                for f in os.listdir(temp_dir)
+                if f.startswith(f"seg_{timestamp}_")
+            ]
+            cleanup_files(input_video_path, synced_audio_path, output_video_path, *temp_seg_files)
             return resp
 
         return send_file(
@@ -151,7 +271,7 @@ def process_video():
         )
 
     except subprocess.CalledProcessError as e:
-        cleanup_files(input_video_path, khmer_audio_path, output_video_path)
+        cleanup_files(input_video_path, synced_audio_path, output_video_path)
         err_msg = e.stderr.decode("utf-8", errors="ignore") if e.stderr else str(e)
         return jsonify({"error": f"FFmpeg error: {err_msg}"}), 500
     except Exception as e:
@@ -160,7 +280,7 @@ def process_video():
                 client.files.delete(name=uploaded_video.name)
             except Exception:
                 pass
-        cleanup_files(input_video_path, khmer_audio_path, output_video_path)
+        cleanup_files(input_video_path, synced_audio_path, output_video_path)
         return jsonify({"error": str(e)}), 500
 
 
