@@ -110,13 +110,9 @@ def process_video():
 
         tts_engine = generate_khmer_tts(khmer_script, voice_type, khmer_audio_path)
 
-        # រក្សាភ្លេង/សំឡេងដើម (បន្ថយមក 0.25) ហើយលាយជាមួយសំឡេងខ្មែរដែលដំឡើងឱ្យឮខ្លាំងនិងច្បាស់
+        # បិទសំឡេងដើមទាំងស្រុង ហើយប្រើតែសំឡេងខ្មែរដែលដំឡើងឱ្យឮខ្លាំងនិងច្បាស់
         tempo_filter = "atempo=1.18," if tts_engine == "gtts" else ""
-        filter_complex = (
-            f"[0:a]volume=0.25[orig];"
-            f"[1:a]{tempo_filter}highpass=f=80,volume=2.0,loudnorm[dub];"
-            f"[orig][dub]amix=inputs=2:duration=first:dropout_transition=2[aout]"
-        )
+        audio_filter = f"{tempo_filter}highpass=f=80,volume=2.0,loudnorm"
 
         ffmpeg_cmd = [
             "ffmpeg",
@@ -125,18 +121,19 @@ def process_video():
             input_video_path,
             "-i",
             khmer_audio_path,
-            "-filter_complex",
-            filter_complex,
             "-map",
             "0:v:0",
             "-map",
-            "[aout]",
+            "1:a:0",
             "-c:v",
             "copy",
+            "-af",
+            audio_filter,
             "-c:a",
             "aac",
             "-b:a",
             "160k",
+            "-shortest",
             output_video_path,
         ]
         subprocess.run(ffmpeg_cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
