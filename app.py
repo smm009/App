@@ -13,12 +13,11 @@ app = Flask(__name__)
 
 async def _run_edge_tts(text: str, voice_type: str, output_audio_path: str) -> None:
     voice = "km-KH-SreymomNeural" if voice_type == "female" else "km-KH-PisethNeural"
-    communicate = edge_tts.Communicate(text, voice, rate="+15%")
+    communicate = edge_tts.Communicate(text, voice, rate="+15%", pitch="+0Hz")
     await communicate.save(output_audio_path)
 
 
 def generate_khmer_tts(text: str, voice_type: str, output_audio_path: str) -> str:
-    # ១. ព្យាយាមប្រើ edge_tts ជាមុនសិន
     try:
         asyncio.run(_run_edge_tts(text, voice_type, output_audio_path))
         if os.path.exists(output_audio_path) and os.path.getsize(output_audio_path) > 0:
@@ -26,7 +25,6 @@ def generate_khmer_tts(text: str, voice_type: str, output_audio_path: str) -> st
     except Exception:
         pass
 
-    # ២. បើ edge_tts បរាជ័យ (ដូចជាជាប់ 403 លើ Render) សូមប្តូរទៅប្រើ gTTS ភាសាខ្មែរ
     tts = gTTS(text=text, lang="km")
     tts.save(output_audio_path)
     return "gtts"
@@ -88,11 +86,10 @@ def process_video():
             return jsonify({"error": "Gemini មិនអាចដំណើរការឯកសារវីដេអូនេះបានទេ"}), 500
 
         prompt = (
-            "អ្នកជាអ្នកនិយាយរៀបរាប់សាច់រឿងវីដេអូខ្លីជាភាសាខ្មែរ (Video Recap / Voiceover Narrator)។ "
-            "សូមមើលសកម្មភាព ទឹកមុខ និងស្ដាប់សំឡេងក្នុងវីដេអូ រួចរៀបរាប់សាច់រឿងជាភាសាខ្មែរ "
-            "ឱ្យខ្លី ខ្លឹមសារ ច្បាស់ ធម្មជាតិ ជក់ចិត្ត និងស៊ីចង្វាក់នឹងរយៈពេលវីដេអូ។ "
+            "អ្នកជាអ្នកនិយាយរៀបរាប់សាច់រឿងវីដេអូខ្លីជាភាសាខ្មែរ ដោយនិយាយតាមសកម្មភាព និងសាច់រឿងក្នុងវីដេអូ។ "
+            "សូមសរសេរអត្ថបទឱ្យខ្លី ខ្លឹមសារ ច្បាស់ ស្វាហាប់ និងស៊ីពេលជាមួយឈុតនីមួយៗក្នុងវីដេអូ។ "
             "ប្រើភាសានិយាយរៀបរាប់រឿងធម្មតា (ឧទាហរណ៍៖ កំលោះនេះ ស្រាប់តែ ភ្លាមនោះ ប៉ុន្តែ)។ "
-            "សូមផ្ដល់តែអត្ថបទសម្រាប់អានប៉ុណ្ណោះ ហាមដាក់ចំណងជើង សញ្ញាផ្កាយ Emoji ឬ Markdown ឡើយ។"
+            "ផ្ដល់តែអត្ថបទសម្រាប់អានប៉ុណ្ណោះ ហាមដាក់ចំណងជើង សញ្ញាផ្កាយ Emoji ឬ Markdown ឡើយ។"
         )
 
         response = client.models.generate_content(
@@ -113,8 +110,13 @@ def process_video():
 
         tts_engine = generate_khmer_tts(khmer_script, voice_type, khmer_audio_path)
 
-        # បើប្រើ gTTS ពន្លឿនល្បឿនសំឡេង 1.15x ដើម្បីកុំឱ្យយឺតពេក និងស្ដាប់ទៅស្វាហាប់ជាងមុន
-        audio_filter = ["-af", "atempo=1.15"] if tts_engine == "gtts" else []
+        # រក្សាភ្លេង/សំឡេងដើម (បន្ថយមក 0.25) ហើយលាយជាមួយសំឡេងខ្មែរដែលដំឡើងឱ្យឮខ្លាំងនិងច្បាស់
+        tempo_filter = "atempo=1.18," if tts_engine == "gtts" else ""
+        filter_complex = (
+            f"[0:a]volume=0.25[orig];"
+            f"[1:a]{tempo_filter}highpass=f=80,volume=2.0,loudnorm[dub];"
+            f"[orig][dub]amix=inputs=2:duration=first:dropout_transition=2[aout]"
+        )
 
         ffmpeg_cmd = [
             "ffmpeg",
@@ -123,18 +125,18 @@ def process_video():
             input_video_path,
             "-i",
             khmer_audio_path,
-            "-c:v",
-            "copy",
-            *audio_filter,
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
+            "-filter_complex",
+            filter_complex,
             "-map",
             "0:v:0",
             "-map",
-            "1:a:0",
-            "-shortest",
+            "[aout]",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "160k",
             output_video_path,
         ]
         subprocess.run(ffmpeg_cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
