@@ -212,19 +212,21 @@ def process_video():
         except ValueError:
             start_sec = 0.0
 
+        # ប្រសិនបើដាក់ម៉ោងចាប់ផ្តើមធំជាង ឬស្មើប្រវែងវីដេអូ ឱ្យចាប់ផ្តើមពី 0 វិញដើម្បីកុំឱ្យជាប់ Error
         if start_sec >= total_duration:
-            cleanup_files(input_video_path, trimmed_video_path, output_video_path)
-            return jsonify({"error": "ម៉ោងចាប់ផ្តើមធំជាង ឬស្មើរយៈពេលវីដេអូ"}), 400
+            start_sec = 0.0
 
         try:
             end_sec = float(raw_end) if raw_end else total_duration
         except ValueError:
             end_sec = total_duration
 
-        end_sec = min(total_duration, max(start_sec + 1.0, end_sec))
-        range_duration = end_sec - start_sec
+        if end_sec <= start_sec:
+            end_sec = total_duration
 
-        # កាត់យកចន្លោះពេល [start_sec, end_sec] និងលុប Subtitle streams (-sn)
+        end_sec = min(total_duration, max(min(total_duration, start_sec + 1.0), end_sec))
+        range_duration = max(0.5, end_sec - start_sec)
+
         trim_cmd = [
             "ffmpeg",
             "-y",
@@ -282,7 +284,6 @@ def process_video():
         )
 
         if remove_text:
-            # ដក/គ្របអក្សរចេញពីតំបន់អក្សរលើវីដេអូ (ផ្នែកខាងក្រោម និងខាងលើ) និងលុប Subtitle streams
             vf_filter = (
                 "delogo=x=iw*0.04:y=ih*0.76:w=iw*0.92:h=ih*0.20:show=0,"
                 "delogo=x=iw*0.04:y=ih*0.03:w=iw*0.92:h=ih*0.12:show=0"
