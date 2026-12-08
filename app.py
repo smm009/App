@@ -212,7 +212,7 @@ def process_video():
         except ValueError:
             start_sec = 0.0
 
-        # ប្រសិនបើដាក់ម៉ោងចាប់ផ្តើមធំជាង ឬស្មើប្រវែងវីដេអូ ឱ្យចាប់ផ្តើមពី 0 វិញដើម្បីកុំឱ្យជាប់ Error
+        # កែតម្រូវពេលវេលាស្វ័យប្រវត្តិ (Auto-clamp) ដើម្បីកុំឱ្យជាប់ Error 400
         if start_sec >= total_duration:
             start_sec = 0.0
 
@@ -264,13 +264,34 @@ def process_video():
             "ផ្ដល់តែ JSON array នៃ object ដែលមាន key: start (number), end (number), text (string) ប៉ុណ្ណោះ។"
         )
 
-        response = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=[uploaded_video, prompt],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-            ),
-        )
+        # Retry ស្វ័យប្រវត្តិ និងប្តូរ Model បម្រុងប្រសិនបើ Gemini ជាប់ 503 / 429
+        models_to_try = ["gemini-3.5-flash-lite", "gemini-2.5-flash"]
+        response = None
+        last_err = None
+
+        for model_name in models_to_try:
+            for attempt in range(3):
+                try:
+                    response = client.models.generate_content(
+                        model=model_name,
+                        contents=[uploaded_video, prompt],
+                        config=types.GenerateContentConfig(
+                            response_mime_type="application/json",
+                        ),
+                    )
+                    break
+                except Exception as err:
+                    last_err = err
+                    err_str = str(err)
+                    if "503" in err_str or "UNAVAILABLE" in err_str or "429" in err_str:
+                        time.sleep(3 * (attempt + 1))
+                        continue
+                    raise
+            if response is not None:
+                break
+
+        if response is None:
+            raise RuntimeError(f"Server របស់ Gemini កំពុងមមាញឹកខ្លាំង សូមព្យាយាមម្តងទៀតបន្តិចក្រោយ៖ {last_err}")
 
         try:
             client.files.delete(name=uploaded_video.name)
