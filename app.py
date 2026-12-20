@@ -1,405 +1,472 @@
-import os
-import json
-import time
-import asyncio
-import subprocess
-import tempfile
-from flask import Flask, request, jsonify, send_file, after_this_request
-from google import genai
-from google.genai import types
-import edge_tts
-from gtts import gTTS
+# -*- coding: utf-8 -*-
+import os, io, re, json, time, hmac, hashlib, threading, datetime
+import requests as http_req
+from flask import Flask, request as flask_request, jsonify
 
-app = Flask(__name__)
+# ═══════════════════════════════════════════════════════════
+#  CONFIG
+# ═══════════════════════════════════════════════════════════
+PAGE_ACCESS_TOKEN = os.environ.get(
+    "PAGE_ACCESS_TOKEN",
+    "EAAVyW2iO4KABTW6ZB91MrUHu31VsBZAoXaHcj6ZBOuH9jvbtctjZAj0zxO8MRhZAYYLxBZCclNUMIFDSv31U3NjqhWMauZC3PpWAonC9eGYRLWaepZA6tCkR2310IoVl8LTWhZBwJonI6rGocUngAgIKsA8mPLlp384ilcAoL6soH2H2XwRK6ZBKlaCMRRZBiHt8pxAReC1EaYbxQZDZD",
+)
+APP_SECRET        = os.environ.get("APP_SECRET", "")          # ពី App settings -> Basic
+VERIFY_TOKEN      = os.environ.get("VERIFY_TOKEN", "kairozen_verify_2026")
+ADMIN_PSID        = os.environ.get("ADMIN_PSID", "")          # ដាក់ PSID របស់ Admin (string)
+GRAPH_VERSION     = "v21.0"
 
+BAKONG_TOKEN      = os.environ.get("BAKONG_TOKEN", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJkYXRhIjp7ImlkIjoiMjI2YTQ5YmJkNWY5NDRhMyJ9LCJpYXQiOjE3OTQxOTIzOTgsImV4cCI6MTgwMTk2ODM5OH0.PggPYpRIIZJA7GzXWWpWnCXcI7VX9-3T3wuy2Pn1e1Y")
+BANK_ACCOUNT      = "mon_samnang@bkrt"
+MERCHANT_NAME     = "KhmerSMM"
+MERCHANT_CITY     = "Phnom Penh"
 
-async def _run_edge_tts(text: str, voice_type: str, output_audio_path: str) -> None:
-    voice = "km-KH-SreymomNeural" if voice_type == "female" else "km-KH-PisethNeural"
-    communicate = edge_tts.Communicate(text, voice, rate="+18%", pitch="+0Hz")
-    await communicate.save(output_audio_path)
+DEPOSIT_EXPIRE_SEC = 300
+STOCK_ALERT_MIN    = 5
 
+WALLETS_FILE    = "aio_wallets.json"
+USERS_FILE      = "aio_users.json"
+LANG_FILE       = "aio_lang.json"
+DISCOUNT_FILE   = "aio_discount.json"
+PRODUCTS_FILE   = "aio_products.json"
+ORDERS_FILE     = "aio_orders.json"
+STOCK_FILE      = "aio_stock.json"
+STORE_DEP_FILE  = "aio_store_deposits.json"
+SMM_API_FILE    = "aio_smm_api.json"
+SMM_SVC_FILE    = "aio_smm_services.json"
+SMM_ORD_FILE    = "aio_smm_orders.json"
+SMM_PROFIT_FILE = "aio_smm_profit.json"
 
-def generate_segment_tts(text: str, voice_type: str, output_audio_path: str) -> str:
+def _load(path, default):
     try:
-        asyncio.run(_run_edge_tts(text, voice_type, output_audio_path))
-        if os.path.exists(output_audio_path) and os.path.getsize(output_audio_path) > 0:
-            return "edge_tts"
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
     except Exception:
-        pass
+        return default
 
-    tts = gTTS(text=text, lang="km")
-    tts.save(output_audio_path)
-    return "gtts"
+def _save(path, data):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
 
+wallets         = _load(WALLETS_FILE, {})
+users_db        = _load(USERS_FILE, {})
+user_lang       = _load(LANG_FILE, {})
+discount_config = _load(DISCOUNT_FILE, {"active": False, "pct": 0})
+products        = _load(PRODUCTS_FILE, [])
+orders          = _load(ORDERS_FILE, {})
+stock           = _load(STOCK_FILE, {})
+store_deps      = _load(STORE_DEP_FILE, {})
+smm_api         = _load(SMM_API_FILE, {"url": "", "key": ""})
+smm_services    = _load(SMM_SVC_FILE, {})
+smm_orders      = _load(SMM_ORD_FILE, {})
+smm_profit      = _load(SMM_PROFIT_FILE, {"pct": 20})
+waiting         = {}
 
-def get_media_duration(file_path: str) -> float:
-    try:
-        cmd = [
-            "ffprobe",
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            file_path,
-        ]
-        out = subprocess.check_output(cmd, stderr=subprocess.STDOUT).decode().strip()
-        return max(0.5, float(out))
-    except Exception:
-        return 3.0
+def bal(uid): return float(wallets.get(str(uid), 0))
+def add_bal(uid, amt):
+    wallets[str(uid)] = round(bal(uid) + float(amt), 2)
+    _save(WALLETS_FILE, wallets)
+def ded_bal(uid, amt):
+    wallets[str(uid)] = max(0.0, round(bal(uid) - float(amt), 2))
+    _save(WALLETS_FILE, wallets)
+def calc_price(price):
+    if discount_config.get("active"):
+        return round(float(price) * (1 - float(discount_config.get("pct", 0)) / 100), 2)
+    return round(float(price), 2)
+def is_admin(psid): return bool(ADMIN_PSID) and str(psid) == str(ADMIN_PSID)
+def is_banned(psid): return bool(users_db.get(str(psid), {}).get("banned", False))
 
-
-def parse_segments_from_text(raw_text: str, range_duration: float) -> list:
-    cleaned = (raw_text or "").strip()
-    if cleaned.startswith("```"):
-        lines = cleaned.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        cleaned = "\n".join(lines).strip()
-
-    try:
-        data = json.loads(cleaned)
-        if isinstance(data, list) and len(data) > 0:
-            return data
-    except Exception:
-        pass
-
-    sentences = [s.strip() for s in cleaned.replace("។", ".").split(".") if s.strip()]
-    if not sentences:
-        sentences = [cleaned] if cleaned else ["សូមទស្សនាបន្ត។"]
-
-    step = range_duration / len(sentences)
-    fallback = []
-    for i, sent in enumerate(sentences):
-        start_t = round(i * step, 2)
-        end_t = round(min(range_duration, (i + 1) * step), 2)
-        fallback.append({"start": start_t, "end": end_t, "text": sent})
-    return fallback
-
-
-def build_synced_voiceover(
-    segments: list,
-    voice_type: str,
-    range_duration: float,
-    temp_dir: str,
-    ts: int,
-) -> str:
-    synced_wav = os.path.join(temp_dir, f"synced_khmer_{ts}.wav")
-    inputs = []
-    filter_parts = []
-    mix_labels = []
-
-    valid_idx = 0
-    for idx, seg in enumerate(segments):
-        text = (seg.get("text") or "").strip()
-        if not text:
-            continue
-
-        start_sec = float(seg.get("start", 0.0))
-        end_sec = float(seg.get("end", start_sec + 3.0))
-        if start_sec < 0:
-            start_sec = 0.0
-        if start_sec >= range_duration:
-            continue
-
-        slot_duration = max(0.8, min(end_sec, range_duration) - start_sec)
-        raw_mp3 = os.path.join(temp_dir, f"seg_{ts}_{idx}.mp3")
-        engine = generate_segment_tts(text, voice_type, raw_mp3)
-
-        seg_dur = get_media_duration(raw_mp3)
-        base_tempo = 1.20 if engine == "gtts" else 1.0
-        adjusted_dur = seg_dur / base_tempo
-
-        atempo_filters = []
-        if base_tempo != 1.0:
-            atempo_filters.append(f"atempo={base_tempo:.2f}")
-
-        if adjusted_dur > slot_duration:
-            ratio = adjusted_dur / slot_duration
-            extra_tempo = min(1.5, ratio)
-            atempo_filters.append(f"atempo={extra_tempo:.2f}")
-
-        delay_ms = int(start_sec * 1000)
-        chain = ",".join(atempo_filters) + "," if atempo_filters else ""
-        label = f"s{valid_idx}"
-        inputs.extend(["-i", raw_mp3])
-        filter_parts.append(
-            f"[{valid_idx}:a]{chain}highpass=f=80,volume=2.2,adelay={delay_ms}|{delay_ms}[{label}]"
-        )
-        mix_labels.append(f"[{label}]")
-        valid_idx += 1
-
-    if not mix_labels:
-        raise RuntimeError("មិនអាចបង្កើតសំឡេងតាមឈុតវីដេអូបានទេ")
-
-    filter_parts.append(
-        f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:normalize=0:dropout_transition=0,"
-        f"apad=whole_dur={range_duration:.2f},loudnorm[final_a]"
+# ─── Messenger Send API ───
+def send_text(psid, text, quick_replies=None):
+    payload = {"recipient": {"id": str(psid)}, "message": {"text": text[:2000]}}
+    if quick_replies:
+        payload["message"]["quick_replies"] = quick_replies[:13]
+    http_req.post(
+        f"https://graph.facebook.com/{GRAPH_VERSION}/me/messages",
+        params={"access_token": PAGE_ACCESS_TOKEN},
+        json=payload,
+        timeout=15,
     )
 
-    cmd = [
-        "ffmpeg",
-        "-y",
-        *inputs,
-        "-filter_complex",
-        ";".join(filter_parts),
-        "-map",
-        "[final_a]",
-        "-t",
-        f"{range_duration:.2f}",
-        synced_wav,
-    ]
-    subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    return synced_wav
+def send_buttons(psid, text, buttons):
+    payload = {
+        "recipient": {"id": str(psid)},
+        "message": {
+            "attachment": {
+                "type": "template",
+                "payload": {
+                    "template_type": "button",
+                    "text": text[:640],
+                    "buttons": buttons[:3],
+                },
+            }
+        },
+    }
+    http_req.post(
+        f"https://graph.facebook.com/{GRAPH_VERSION}/me/messages",
+        params={"access_token": PAGE_ACCESS_TOKEN},
+        json=payload,
+        timeout=15,
+    )
 
+def send_image_bytes(psid, img_bytes, caption=None):
+    files = {"filedata": ("khqr.png", img_bytes, "image/png")}
+    data = {
+        "recipient": json.dumps({"id": str(psid)}),
+        "message": json.dumps({"attachment": {"type": "image", "payload": {}}}),
+    }
+    http_req.post(
+        f"https://graph.facebook.com/{GRAPH_VERSION}/me/messages",
+        params={"access_token": PAGE_ACCESS_TOKEN},
+        data=data,
+        files=files,
+        timeout=20,
+    )
+    if caption:
+        send_text(psid, caption)
 
-def cleanup_files(*paths: str) -> None:
-    for path in paths:
-        try:
-            if path and os.path.exists(path):
-                os.remove(path)
-        except OSError:
-            pass
+def qr_payload(title, payload):
+    return {"content_type": "text", "title": title[:20], "payload": payload}
 
-
-@app.route("/", methods=["GET"])
-@app.route("/health", methods=["GET"])
-def health_check():
-    return jsonify({"status": "ok", "message": "Khmer Video Dubbing Server is running"}), 200
-
-
-@app.route("/process-video", methods=["POST"])
-def process_video():
-    input_video_path = None
-    trimmed_video_path = None
-    synced_audio_path = None
-    output_video_path = None
-    uploaded_video = None
-    client = None
-
-    try:
-        if "video" not in request.files:
-            return jsonify({"error": "មិនមានឯកសារវីដេអូផ្ញើមកទេ (No video file provided)"}), 400
-
-        api_key = request.form.get("api_key", "").strip()
-        if not api_key:
-            return jsonify({"error": "សូមបញ្ចូល Gemini API Key ជាមុនសិន!"}), 400
-
-        video_file = request.files["video"]
-        voice_type = request.form.get("voice_type", "female").strip().lower()
-        if voice_type not in ("female", "male"):
-            voice_type = "female"
-
-        remove_text = request.form.get("remove_text", "false").strip().lower() == "true"
-
-        temp_dir = tempfile.gettempdir()
-        timestamp = int(time.time() * 1000)
-        input_video_path = os.path.join(temp_dir, f"input_{timestamp}.mp4")
-        trimmed_video_path = os.path.join(temp_dir, f"trimmed_{timestamp}.mp4")
-        output_video_path = os.path.join(temp_dir, f"output_{timestamp}.mp4")
-
-        video_file.save(input_video_path)
-        total_duration = get_media_duration(input_video_path)
-
-        raw_start = request.form.get("start_sec", "0").strip()
-        raw_end = request.form.get("end_sec", "").strip()
-
-        try:
-            start_sec = max(0.0, float(raw_start)) if raw_start else 0.0
-        except ValueError:
-            start_sec = 0.0
-
-        # កែតម្រូវពេលវេលាស្វ័យប្រវត្តិ (Auto-clamp) ដើម្បីកុំឱ្យជាប់ Error 400
-        if start_sec >= total_duration:
-            start_sec = 0.0
-
-        try:
-            end_sec = float(raw_end) if raw_end else total_duration
-        except ValueError:
-            end_sec = total_duration
-
-        if end_sec <= start_sec:
-            end_sec = total_duration
-
-        end_sec = min(total_duration, max(min(total_duration, start_sec + 1.0), end_sec))
-        range_duration = max(0.5, end_sec - start_sec)
-
-        trim_cmd = [
-            "ffmpeg",
-            "-y",
-            "-ss",
-            f"{start_sec:.2f}",
-            "-t",
-            f"{range_duration:.2f}",
-            "-i",
-            input_video_path,
-            "-c:v",
-            "copy",
-            "-an",
-            "-sn",
-            trimmed_video_path,
+def main_quick_replies(uid):
+    lang = user_lang.get(str(uid), "kh")
+    if lang == "en":
+        return [
+            qr_payload("🛍️ Shop", "MENU_SHOP"),
+            qr_payload("💎 Game Top Up", "MENU_GAME"),
+            qr_payload("📊 SMM", "MENU_SMM"),
+            qr_payload("💳 Top Up", "MENU_DEP"),
+            qr_payload("👜 Wallet", "MENU_WALLET"),
+            qr_payload("📦 Orders", "MENU_ORDERS"),
+            qr_payload("🌐 ភាសា", "TOGGLE_LANG"),
         ]
-        subprocess.run(trim_cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return [
+        qr_payload("🛍️ ហាងឌីជីថល", "MENU_SHOP"),
+        qr_payload("💎 ថុបអាប់ហ្គេម", "MENU_GAME"),
+        qr_payload("📊 សេវា SMM", "MENU_SMM"),
+        qr_payload("💳 ដាក់ប្រាក់", "MENU_DEP"),
+        qr_payload("👜 កាបូបលុយ", "MENU_WALLET"),
+        qr_payload("📦 បញ្ជាទិញ", "MENU_ORDERS"),
+        qr_payload("🌐 English", "TOGGLE_LANG"),
+    ]
 
-        client = genai.Client(api_key=api_key)
-        uploaded_video = client.files.upload(file=trimmed_video_path)
+def show_menu(psid, prefix=""):
+    b = bal(psid)
+    lang = user_lang.get(str(psid), "kh")
+    txt = (
+        f"{prefix}Kairozen カイロゼン\nBalance: ${b:.2f}"
+        if lang == "en"
+        else f"{prefix}Kairozen カイロゼン\nសាច់ប្រាក់: ${b:.2f}"
+    )
+    send_text(psid, txt, main_quick_replies(psid))
 
-        while uploaded_video.state.name == "PROCESSING":
-            time.sleep(2)
-            uploaded_video = client.files.get(name=uploaded_video.name)
+# ─── KHQR & Deposit Watcher ───
+def _generate_khqr(uid, amount, note=""):
+    try:
+        from bakong_khqr import KHQR
+        k = KHQR(BAKONG_TOKEN)
+        return k.create_qr(
+            bank_account=BANK_ACCOUNT, merchant_name=MERCHANT_NAME,
+            merchant_city=MERCHANT_CITY, amount=round(float(amount), 2),
+            currency="USD", bill_number=(note or f"uid{uid}")[:25], static=False,
+        ) or ""
+    except Exception:
+        return ""
 
-        if uploaded_video.state.name == "FAILED":
-            cleanup_files(input_video_path, trimmed_video_path, output_video_path)
-            return jsonify({"error": "Gemini មិនអាចដំណើរការឯកសារវីដេអូនេះបានទេ"}), 500
+def _check_bakong(md5):
+    try:
+        from bakong_khqr import KHQR
+        return KHQR(BAKONG_TOKEN).check_payment(str(md5)) == "PAID"
+    except Exception:
+        return False
 
-        prompt = (
-            f"ផ្នែកវីដេអូនេះមានរយៈពេល {range_duration:.1f} វិនាទី។ "
-            "អ្នកជាអ្នកនិយាយរៀបរាប់សាច់រឿងវីដេអូជាភាសាខ្មែរ ដោយនិយាយតាមសកម្មភាព និងការនិយាយរបស់តួអង្គក្នុងវីដេអូម្ដងមួយឈុតៗ។ "
-            "សូមបំបែកជាឈុតៗតាមពេលវេលា (start និង end គិតពី 0 ដល់រយៈពេលផ្នែកនេះ ជាវិនាទី) ហើយសរសេរអត្ថបទភាសាខ្មែរខ្លីៗ ងាយនិយាយតាមវីដេអូ "
-            "ឱ្យស៊ីនឹងសកម្មភាពក្នុងវីដេអូ។ "
-            "ប្រើភាសានិយាយរៀបរាប់រឿងធម្មតា (ដូចជា៖ កំលោះនេះ ស្រាប់តែ ភ្លាមនោះ)។ "
-            "ផ្ដល់តែ JSON array នៃ object ដែលមាន key: start (number), end (number), text (string) ប៉ុណ្ណោះ។"
+def _watch_deposit(psid, dep_id, amount):
+    deadline = time.time() + DEPOSIT_EXPIRE_SEC
+    while time.time() < deadline:
+        dep = store_deps.get(dep_id)
+        if not dep or dep.get("status") == "confirmed":
+            return
+        if dep.get("md5") and _check_bakong(dep["md5"]):
+            add_bal(psid, amount)
+            dep["status"] = "confirmed"
+            _save(STORE_DEP_FILE, store_deps)
+            send_text(psid, f"✅ ដាក់លុយបានជោគជ័យ! +${amount:.2f}\nBalance: ${bal(psid):.2f}", main_quick_replies(psid))
+            if ADMIN_PSID:
+                send_text(ADMIN_PSID, f"💰 ដាក់លុយ ✅ (Auto)\n👤 {psid}\n💰 ${amount:.2f}")
+            return
+        time.sleep(5)
+    dep = store_deps.get(dep_id)
+    if dep and dep.get("status") == "pending":
+        dep["status"] = "expired"
+        _save(STORE_DEP_FILE, store_deps)
+        send_text(psid, "⏰ QR ផុតកំណត់! សូមដាក់ប្រាក់ម្ដងទៀត។", main_quick_replies(psid))
+
+def send_deposit_qr(psid, amount):
+    import qrcode
+    qr_str = _generate_khqr(psid, amount, f"uid={psid} ${amount}")
+    if not qr_str:
+        send_text(psid, "⚠️ មានបញ្ហា Generate QR! ទំនាក់ទំនង Admin។")
+        return
+    try:
+        from bakong_khqr import KHQR
+        md5_hash = KHQR(BAKONG_TOKEN).generate_md5(qr_str)
+    except Exception:
+        md5_hash = hashlib.md5(qr_str.encode()).hexdigest()
+
+    dep_id = f"dep_{psid}_{int(time.time())}"
+    store_deps[dep_id] = {"uid": str(psid), "amount": float(amount), "status": "pending", "md5": md5_hash}
+    _save(STORE_DEP_FILE, store_deps)
+
+    qr = qrcode.QRCode(box_size=6, border=2)
+    qr.add_data(qr_str); qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
+    buf = io.BytesIO(); img.save(buf, format="PNG"); buf.seek(0)
+
+    send_image_bytes(psid, buf, f"💳 ដាក់ប្រាក់ ${float(amount):.2f} (ផុតកំណត់ 5 នាទី)")
+    if ADMIN_PSID:
+        send_buttons(
+            ADMIN_PSID,
+            f"📥 ស្នើដាក់លុយថ្មី\n👤 {psid}\n💰 ${float(amount):.2f}",
+            [
+                {"type": "postback", "title": "✅ យល់ព្រម", "payload": f"DEP_OK:{dep_id}"},
+                {"type": "postback", "title": "❌ បដិសេធ", "payload": f"DEP_NO:{dep_id}"},
+            ],
         )
+    threading.Thread(target=_watch_deposit, args=(psid, dep_id, float(amount)), daemon=True).start()
 
-        # Retry ស្វ័យប្រវត្តិ និងប្តូរ Model បម្រុងប្រសិនបើ Gemini ជាប់ 503 / 429
-        models_to_try = ["gemini-3.5-flash-lite", "gemini-2.5-flash"]
-        response = None
-        last_err = None
+# ─── SMM & Order Helpers ───
+def _smm_api_post(params):
+    url = smm_api.get("url", "")
+    if not url: return None
+    try:
+        return http_req.post(url, data=params, timeout=25).json()
+    except Exception:
+        return None
 
-        for model_name in models_to_try:
-            for attempt in range(3):
-                try:
-                    response = client.models.generate_content(
-                        model=model_name,
-                        contents=[uploaded_video, prompt],
-                        config=types.GenerateContentConfig(
-                            response_mime_type="application/json",
-                        ),
-                    )
-                    break
-                except Exception as err:
-                    last_err = err
-                    err_str = str(err)
-                    if "503" in err_str or "UNAVAILABLE" in err_str or "429" in err_str:
-                        time.sleep(3 * (attempt + 1))
-                        continue
-                    raise
-            if response is not None:
-                break
+def _stock_key(pid, idx): return f"{pid}__{idx}"
+def _pop_stock(pid, idx):
+    key = _stock_key(pid, idx)
+    items = stock.get(key, [])
+    if not items: return None
+    item = items.pop(0)
+    stock[key] = items
+    _save(STOCK_FILE, stock)
+    return item
 
-        if response is None:
-            raise RuntimeError(f"Server របស់ Gemini កំពុងមមាញឹកខ្លាំង សូមព្យាយាមម្តងទៀតបន្តិចក្រោយ៖ {last_err}")
+def _make_order_id(): return f"KZ{int(time.time())%100000:05d}"
 
-        try:
-            client.files.delete(name=uploaded_video.name)
-            uploaded_video = None
-        except Exception:
-            pass
+# ─── Payload / Action Handlers ───
+def handle_payload(psid, payload):
+    if payload == "TOGGLE_LANG":
+        cur = user_lang.get(str(psid), "kh")
+        user_lang[str(psid)] = "en" if cur == "kh" else "kh"
+        _save(LANG_FILE, user_lang)
+        show_menu(psid, "✅ ")
+        return
+    if payload == "MENU_WALLET":
+        send_text(psid, f"👜 សាច់ប្រាក់: ${bal(psid):.2f}", main_quick_replies(psid)); return
+    if payload == "MENU_DEP":
+        qrs = [qr_payload(f"${a}", f"DEP_AMT:{a}") for a in [1, 2, 5, 10, 20, 50]]
+        qrs.append(qr_payload("✏️ ផ្ទាល់ខ្លួន", "DEP_CUSTOM"))
+        send_text(psid, "💳 ជ្រើសចំនួនដាក់ប្រាក់:", qrs); return
+    if payload == "DEP_CUSTOM":
+        waiting[psid] = {"step": "dep_custom"}
+        send_text(psid, "✏️ វាយចំនួន $ (ចាប់ពី 0.10 ឡើងទៅ):"); return
+    if payload.startswith("DEP_AMT:"):
+        send_deposit_qr(psid, float(payload.split(":", 1)[1])); return
+    if payload == "MENU_GAME":
+        game_ids = ["mobilelegends", "freefire", "roblox", "pubgmobile"]
+        qrs = [qr_payload(f"{p.get('icon','🎮')} {p['name']}", f"GAME:{p['id']}") for p in products if p["id"] in game_ids]
+        send_text(psid, "💎 ជ្រើសរើសហ្គេម:", qrs or main_quick_replies(psid)); return
+    if payload.startswith("GAME:"):
+        gid = payload.split(":", 1)[1]
+        p = next((x for x in products if x["id"] == gid), None)
+        if not p: return
+        qrs = [qr_payload(f"{pl['label']} ${calc_price(pl['price']):.2f}", f"BUY_GAME:{gid}:{i}") for i, pl in enumerate(p.get("plans", []))]
+        send_text(psid, f"{p['name']} — ជ្រើសកញ្ចប់:", qrs); return
+    if payload.startswith("BUY_GAME:"):
+        _, gid, idx = payload.split(":")
+        waiting[psid] = {"step": "game_id", "gid": gid, "idx": int(idx)}
+        send_text(psid, "🎮 ផ្ញើ User ID / Zone ID / Username របស់អ្នក:"); return
+    if payload == "MENU_SHOP":
+        game_ids = {"mobilelegends", "freefire", "roblox", "pubgmobile"}
+        qrs = [qr_payload(f"{p.get('icon','🛍️')} {p['name']}", f"PROD:{p['id']}") for p in products if p["id"] not in game_ids]
+        send_text(psid, "🛍️ ជ្រើសផលិតផល:", qrs or main_quick_replies(psid)); return
+    if payload.startswith("PROD:"):
+        pid = payload.split(":", 1)[1]
+        p = next((x for x in products if x["id"] == pid), None)
+        if not p: return
+        qrs = [qr_payload(f"{pl['label']} ${calc_price(pl['price']):.2f}", f"BUY_PROD:{pid}:{i}") for i, pl in enumerate(p.get("plans", []))]
+        send_text(psid, f"{p['name']} — ជ្រើស Plan:", qrs); return
+    if payload.startswith("BUY_PROD:"):
+        _, pid, idx = payload.split(":")
+        idx = int(idx)
+        p = next((x for x in products if x["id"] == pid), None)
+        if not p: return
+        plan = p["plans"][idx]
+        price = calc_price(plan["price"])
+        if bal(psid) < price:
+            send_text(psid, f"❌ លុយមិនគ្រប់! Balance: ${bal(psid):.2f}", main_quick_replies(psid)); return
+        item = _pop_stock(pid, idx)
+        if not item:
+            send_text(psid, "❌ ស្តុកអស់ហើយ!", main_quick_replies(psid)); return
+        ded_bal(psid, price)
+        oid = _make_order_id()
+        orders[oid] = {"uid": str(psid), "prod_name": p["name"], "plan": plan["label"], "price": price, "items": [item], "ts": int(time.time())}
+        _save(ORDERS_FILE, orders)
+        val = item["data"] if isinstance(item, dict) else item
+        send_text(psid, f"✅ ទិញបានជោគជ័យ! ({oid})\n{val}", main_quick_replies(psid)); return
+    if payload == "MENU_SMM":
+        cats = []
+        for s in smm_services.values():
+            if s.get("category") not in cats: cats.append(s.get("category"))
+        qrs = [qr_payload(c, f"SMM_CAT:{c}") for c in cats]
+        send_text(psid, "📊 ជ្រើស Platform SMM:", qrs or main_quick_replies(psid)); return
+    if payload.startswith("SMM_CAT:"):
+        cat = payload.split(":", 1)[1]
+        qrs = [qr_payload(s.get("label", k), f"SMM_SVC:{k}") for k, s in smm_services.items() if s.get("category") == cat]
+        send_text(psid, f"📂 {cat}:", qrs); return
+    if payload.startswith("SMM_SVC:"):
+        slug = payload.split(":", 1)[1]
+        waiting[psid] = {"step": "smm_qty", "slug": slug}
+        send_text(psid, "🔢 វាយចំនួន (Quantity) ដែលចង់កម្ម៉ង់:"); return
+    if payload == "MENU_ORDERS":
+        my = [f"{oid}: {o.get('prod_name') or o.get('label')} (${o.get('price',0):.2f})" for oid, o in {**orders, **smm_orders}.items() if o.get("uid") == str(psid)][-10:]
+        send_text(psid, "📦 បញ្ជាទិញ:\n" + ("\n".join(my) if my else "គ្មាន Order"), main_quick_replies(psid)); return
+    if payload.startswith("DEP_OK:") and is_admin(psid):
+        dep_id = payload.split(":", 1)[1]
+        dep = store_deps.get(dep_id)
+        if dep and dep.get("status") != "confirmed":
+            dep["status"] = "confirmed"; _save(STORE_DEP_FILE, store_deps)
+            add_bal(dep["uid"], dep["amount"])
+            send_text(dep["uid"], f"✅ Admin បានបញ្ចូលប្រាក់ ${float(dep['amount']):.2f}!", main_quick_replies(dep["uid"]))
+            send_text(psid, f"✅ Approved {dep_id}")
+        return
+    if payload.startswith("DEP_NO:") and is_admin(psid):
+        dep_id = payload.split(":", 1)[1]
+        if dep_id in store_deps:
+            store_deps[dep_id]["status"] = "rejected"; _save(STORE_DEP_FILE, store_deps)
+            send_text(psid, f"❌ Rejected {dep_id}")
+        return
+    show_menu(psid)
 
-        segments = parse_segments_from_text(response.text or "", range_duration)
-        synced_audio_path = build_synced_voiceover(
-            segments, voice_type, range_duration, temp_dir, timestamp
-        )
+def handle_text(psid, text):
+    uid_str = str(psid)
+    users_db.setdefault(uid_str, {"banned": False})
+    users_db[uid_str]["last"] = int(time.time())
+    _save(USERS_FILE, users_db)
+    if is_banned(psid) and not is_admin(psid):
+        send_text(psid, "🚫 គណនីរបស់អ្នកត្រូវបាន ban!"); return
 
-        if remove_text:
-            vf_filter = (
-                "delogo=x=iw*0.04:y=ih*0.76:w=iw*0.92:h=ih*0.20:show=0,"
-                "delogo=x=iw*0.04:y=ih*0.03:w=iw*0.92:h=ih*0.12:show=0"
-            )
-            ffmpeg_cmd = [
-                "ffmpeg",
-                "-y",
-                "-i",
-                trimmed_video_path,
-                "-i",
-                synced_audio_path,
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0",
-                "-vf",
-                vf_filter,
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "23",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "160k",
-                "-sn",
-                "-shortest",
-                output_video_path,
-            ]
-        else:
-            ffmpeg_cmd = [
-                "ffmpeg",
-                "-y",
-                "-i",
-                trimmed_video_path,
-                "-i",
-                synced_audio_path,
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0",
-                "-c:v",
-                "copy",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "160k",
-                "-sn",
-                "-shortest",
-                output_video_path,
-            ]
+    text = (text or "").strip()
+    if text.lower() in ("/start", "start", "menu", "hi", "hello", "សួស្តី"):
+        waiting.pop(psid, None)
+        show_menu(psid, "👋 ")
+        return
 
-        subprocess.run(ffmpeg_cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-        @after_this_request
-        def remove_temp_files(resp):
-            temp_seg_files = [
-                os.path.join(temp_dir, f)
-                for f in os.listdir(temp_dir)
-                if f.startswith(f"seg_{timestamp}_")
-            ]
-            cleanup_files(
-                input_video_path,
-                trimmed_video_path,
-                synced_audio_path,
-                output_video_path,
-                *temp_seg_files,
-            )
-            return resp
-
-        return send_file(
-            output_video_path,
-            as_attachment=True,
-            download_name="khmer_dubbed_video.mp4",
-            mimetype="video/mp4",
-        )
-
-    except subprocess.CalledProcessError as e:
-        cleanup_files(input_video_path, trimmed_video_path, synced_audio_path, output_video_path)
-        err_msg = e.stderr.decode("utf-8", errors="ignore") if e.stderr else str(e)
-        return jsonify({"error": f"FFmpeg error: {err_msg}"}), 500
-    except Exception as e:
-        if client and uploaded_video:
+    step = waiting.get(psid)
+    if step:
+        if step["step"] == "dep_custom":
+            waiting.pop(psid, None)
             try:
-                client.files.delete(name=uploaded_video.name)
+                amt = float(text.replace("$", ""))
+                if amt < 0.1: raise ValueError
+                send_deposit_qr(psid, amt)
             except Exception:
-                pass
-        cleanup_files(input_video_path, trimmed_video_path, synced_audio_path, output_video_path)
-        return jsonify({"error": str(e)}), 500
+                send_text(psid, "❌ ចំនួនមិនត្រឹមត្រូវ (ចាប់ពី 0.10 ឡើងទៅ)។")
+            return
+        if step["step"] == "game_id":
+            waiting.pop(psid, None)
+            p = next((x for x in products if x["id"] == step["gid"]), None)
+            plan = p["plans"][step["idx"]]
+            price = calc_price(plan["price"])
+            if bal(psid) < price:
+                send_text(psid, f"❌ លុយមិនគ្រប់! Balance: ${bal(psid):.2f}", main_quick_replies(psid)); return
+            ded_bal(psid, price)
+            oid = _make_order_id()
+            orders[oid] = {"uid": uid_str, "prod_name": p["name"], "plan": plan["label"], "price": price, "input_id": text, "status": "pending_topup", "ts": int(time.time())}
+            _save(ORDERS_FILE, orders)
+            send_text(psid, f"✅ បានទទួល Order ({oid}) សម្រាប់ {text}!", main_quick_replies(psid))
+            if ADMIN_PSID:
+                send_text(ADMIN_PSID, f"🎮 Game Order {oid}\nUser: {psid}\n{p['name']} - {plan['label']}\nID: {text}")
+            return
+        if step["step"] == "smm_qty":
+            try:
+                qty = int(re.sub(r"[^\d]", "", text))
+                waiting[psid] = {"step": "smm_link", "slug": step["slug"], "qty": qty}
+                send_text(psid, "🔗 ផ្ញើ Link របស់អ្នក:")
+            except Exception:
+                send_text(psid, "❌ វាយចំនួនជាលេខ។")
+            return
+        if step["step"] == "smm_link":
+            waiting.pop(psid, None)
+            slug, qty = step["slug"], step["qty"]
+            s = smm_services.get(slug)
+            if not s: return
+            pct = float(smm_profit.get("pct", 20))
+            rate = float(s.get("custom_price") or float(s["cost_rate"]) * (1 + pct / 100))
+            price = round(calc_price(rate) * qty / 1000, 4)
+            if bal(psid) < price:
+                send_text(psid, f"❌ លុយមិនគ្រប់! ត្រូវការ ${price:.4f}", main_quick_replies(psid)); return
+            ded_bal(psid, price)
+            res = _smm_api_post({"key": smm_api.get("key", ""), "action": "add", "service": s["api_id"], "link": text, "quantity": qty}) or {}
+            oid = _make_order_id()
+            smm_orders[oid] = {"uid": uid_str, "slug": slug, "label": s.get("label", slug), "qty": qty, "price": price, "link": text, "api_order_id": str(res.get("order", "")), "status": "pending", "ts": int(time.time())}
+            _save(SMM_ORD_FILE, smm_orders)
+            send_text(psid, f"✅ បញ្ជា SMM បានជោគជ័យ! ({oid})\nBalance: ${bal(psid):.2f}", main_quick_replies(psid))
+            return
 
+    if is_admin(psid) and text.startswith("/addbal "):
+        parts = text.split()
+        if len(parts) == 3:
+            add_bal(parts[1], float(parts[2]))
+            send_text(psid, f"✅ +{parts[2]} -> {parts[1]}")
+            return
+
+    show_menu(psid, "❓ ប្រើប៊ូតុងខាងក្រោម:\n")
+
+# ─── Flask Webhook ───
+app = Flask(__name__)
+
+def _valid_sig(raw_body, sig_header):
+    if not APP_SECRET:
+        return True
+    if not sig_header or not sig_header.startswith("sha256="):
+        return False
+    expected = hmac.new(APP_SECRET.encode(), raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, sig_header.split("=", 1)[1])
+
+@app.route("/webhook", methods=["GET"])
+def verify_webhook():
+    if flask_request.args.get("hub.mode") == "subscribe" and flask_request.args.get("hub.verify_token") == VERIFY_TOKEN:
+        return flask_request.args.get("hub.challenge", ""), 200
+    return "Forbidden", 403
+
+@app.route("/webhook", methods=["POST"])
+def receive_webhook():
+    raw = flask_request.get_data()
+    if not _valid_sig(raw, flask_request.headers.get("X-Hub-Signature-256", "")):
+        return "Invalid signature", 403
+    data = flask_request.get_json(silent=True) or {}
+    if data.get("object") == "page":
+        for entry in data.get("entry", []):
+            for ev in entry.get("messaging", []):
+                sender = ev.get("sender", {}).get("id")
+                if not sender:
+                    continue
+                if "message" in ev:
+                    msg = ev["message"]
+                    qr = msg.get("quick_reply", {}).get("payload")
+                    if qr:
+                        handle_payload(sender, qr)
+                    elif msg.get("text"):
+                        handle_text(sender, msg["text"])
+                elif "postback" in ev:
+                    handle_payload(sender, ev["postback"].get("payload", ""))
+    return "EVENT_RECEIVED", 200
+
+@app.route("/health")
+def health():
+    return jsonify({"status": "ok", "platform": "messenger"})
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port, debug=False)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5055)))
