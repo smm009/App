@@ -8,7 +8,7 @@ from flask import Flask, request as flask_request, jsonify, Response
 # ═══════════════════════════════════════════════════════════
 PAGE_ACCESS_TOKEN = os.environ.get(
     "PAGE_ACCESS_TOKEN",
-    "EAAVyW2iO4KABTW6ZB91MrUHu31VsBZAoXaHcj6ZBOuH9jvbtctjZAj0zxO8MRhZAYYLxBZCclNUMIFDSv31U3NjqhWMauZC3PpWAonC9eGYRLWaepZA6tCkR2310IoVl8LTWhZBwJonI6rGocUngAgIKsA8mPLlp384ilcAoL6soH2H2XwRK6ZBKlaCMRRZBiHt8pxAReC1EaYbxQZDZD",
+    "EAAVyW2iO4KABTajx16OiYeUpVfTBgu1O1lOVbZBDj36a3oCeSBRjub0Bpes4XPb3pT7goh6DsBazO26ZBwf1cyqY92fd9erPBZCdJpNjxZA3YRVJRgmZBCfLjUu7ZBNKdQjCnzwK3F8HhvCwNzLXUuMd2xKG9t8xZAwBWi2eMizZCvb2I1ZC36pvZCXZAIHea30nQ6ek8jUngZDZD",
 )
 APP_SECRET        = os.environ.get("APP_SECRET", "")          # ពី App settings -> Basic
 VERIFY_TOKEN      = os.environ.get("VERIFY_TOKEN", "kairozen_verify_2026")
