@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 import os, io, re, json, time, hmac, hashlib, threading, datetime
 import requests as http_req
-from flask import Flask, request as flask_request, jsonify
+from flask import Flask, request as flask_request, jsonify, Response
 
 # ═══════════════════════════════════════════════════════════
 #  CONFIG
@@ -60,6 +60,38 @@ smm_services    = _load(SMM_SVC_FILE, {})
 smm_orders      = _load(SMM_ORD_FILE, {})
 smm_profit      = _load(SMM_PROFIT_FILE, {"pct": 20})
 waiting         = {}
+
+if not products:
+    products = [
+        {"id": "mobilelegends", "name": "Mobile Legends", "icon": "⚔️",
+         "desc": "MLBB Top Up · Delivery via User ID & Zone ID",
+         "plans": [
+             {"label": "86 Diamonds", "price": 1.20},
+             {"label": "172 Diamonds", "price": 2.40},
+             {"label": "257 Diamonds", "price": 3.60},
+             {"label": "706 Diamonds", "price": 9.50},
+         ]},
+        {"id": "freefire", "name": "Free Fire KH/SG", "icon": "💎",
+         "desc": "Free Fire KH/SG Top Up · Delivery via User ID",
+         "plans": [
+             {"label": "Weekly Pass", "price": 1.54},
+             {"label": "Monthly Membership", "price": 7.59},
+             {"label": "100 Diamonds", "price": 0.87},
+         ]},
+        {"id": "roblox", "name": "Roblox Robux", "icon": "🟥",
+         "desc": "Roblox Robux Top Up · Delivery via Username",
+         "plans": [
+             {"label": "400 Robux", "price": 4.99},
+             {"label": "800 Robux", "price": 9.99},
+         ]},
+        {"id": "pubgmobile", "name": "PUBG Mobile", "icon": "🔫",
+         "desc": "PUBG Mobile UC Top Up · Delivery via Player ID",
+         "plans": [
+             {"label": "60 UC", "price": 0.99},
+             {"label": "325 UC", "price": 4.99},
+         ]},
+    ]
+    _save(PRODUCTS_FILE, products)
 
 def bal(uid): return float(wallets.get(str(uid), 0))
 def add_bal(uid, amt):
@@ -437,9 +469,12 @@ def _valid_sig(raw_body, sig_header):
 
 @app.route("/webhook", methods=["GET"])
 def verify_webhook():
-    if flask_request.args.get("hub.mode") == "subscribe" and flask_request.args.get("hub.verify_token") == VERIFY_TOKEN:
-        return flask_request.args.get("hub.challenge", ""), 200
-    return "Forbidden", 403
+    mode = flask_request.args.get("hub.mode")
+    token = (flask_request.args.get("hub.verify_token") or "").strip()
+    challenge = flask_request.args.get("hub.challenge", "")
+    if mode == "subscribe" and token == (VERIFY_TOKEN or "").strip():
+        return Response(challenge, status=200, mimetype="text/plain")
+    return Response("Forbidden", status=403, mimetype="text/plain")
 
 @app.route("/webhook", methods=["POST"])
 def receive_webhook():
