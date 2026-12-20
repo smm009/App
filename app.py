@@ -112,12 +112,16 @@ def send_text(psid, text, quick_replies=None):
     payload = {"recipient": {"id": str(psid)}, "message": {"text": text[:2000]}}
     if quick_replies:
         payload["message"]["quick_replies"] = quick_replies[:13]
-    http_req.post(
-        f"https://graph.facebook.com/{GRAPH_VERSION}/me/messages",
-        params={"access_token": PAGE_ACCESS_TOKEN},
-        json=payload,
-        timeout=15,
-    )
+    try:
+        r = http_req.post(
+            f"https://graph.facebook.com/{GRAPH_VERSION}/me/messages",
+            params={"access_token": PAGE_ACCESS_TOKEN},
+            json=payload,
+            timeout=15,
+        )
+        print(f"SEND_TEXT to={psid} status={r.status_code} body={r.text[:300]}", flush=True)
+    except Exception as e:
+        print(f"SEND_TEXT_ERR to={psid} err={e}", flush=True)
 
 def send_buttons(psid, text, buttons):
     payload = {
@@ -133,12 +137,16 @@ def send_buttons(psid, text, buttons):
             }
         },
     }
-    http_req.post(
-        f"https://graph.facebook.com/{GRAPH_VERSION}/me/messages",
-        params={"access_token": PAGE_ACCESS_TOKEN},
-        json=payload,
-        timeout=15,
-    )
+    try:
+        r = http_req.post(
+            f"https://graph.facebook.com/{GRAPH_VERSION}/me/messages",
+            params={"access_token": PAGE_ACCESS_TOKEN},
+            json=payload,
+            timeout=15,
+        )
+        print(f"SEND_BTN to={psid} status={r.status_code} body={r.text[:300]}", flush=True)
+    except Exception as e:
+        print(f"SEND_BTN_ERR to={psid} err={e}", flush=True)
 
 def send_image_bytes(psid, img_bytes, caption=None):
     files = {"filedata": ("khqr.png", img_bytes, "image/png")}
@@ -146,13 +154,17 @@ def send_image_bytes(psid, img_bytes, caption=None):
         "recipient": json.dumps({"id": str(psid)}),
         "message": json.dumps({"attachment": {"type": "image", "payload": {}}}),
     }
-    http_req.post(
-        f"https://graph.facebook.com/{GRAPH_VERSION}/me/messages",
-        params={"access_token": PAGE_ACCESS_TOKEN},
-        data=data,
-        files=files,
-        timeout=20,
-    )
+    try:
+        r = http_req.post(
+            f"https://graph.facebook.com/{GRAPH_VERSION}/me/messages",
+            params={"access_token": PAGE_ACCESS_TOKEN},
+            data=data,
+            files=files,
+            timeout=20,
+        )
+        print(f"SEND_IMG to={psid} status={r.status_code} body={r.text[:300]}", flush=True)
+    except Exception as e:
+        print(f"SEND_IMG_ERR to={psid} err={e}", flush=True)
     if caption:
         send_text(psid, caption)
 
@@ -472,6 +484,7 @@ def verify_webhook():
     mode = flask_request.args.get("hub.mode")
     token = (flask_request.args.get("hub.verify_token") or "").strip()
     challenge = flask_request.args.get("hub.challenge", "")
+    print(f"WEBHOOK GET mode={mode} token_match={token == (VERIFY_TOKEN or '').strip()}", flush=True)
     if mode == "subscribe" and token == (VERIFY_TOKEN or "").strip():
         return Response(challenge, status=200, mimetype="text/plain")
     return Response("Forbidden", status=403, mimetype="text/plain")
@@ -479,7 +492,9 @@ def verify_webhook():
 @app.route("/webhook", methods=["POST"])
 def receive_webhook():
     raw = flask_request.get_data()
+    print(f"WEBHOOK POST len={len(raw)}", flush=True)
     if not _valid_sig(raw, flask_request.headers.get("X-Hub-Signature-256", "")):
+        print("WEBHOOK 403: invalid signature", flush=True)
         return "Invalid signature", 403
     data = flask_request.get_json(silent=True) or {}
     if data.get("object") == "page":
@@ -488,6 +503,7 @@ def receive_webhook():
                 sender = ev.get("sender", {}).get("id")
                 if not sender:
                     continue
+                print(f"MSG from={sender} keys={list(ev.keys())}", flush=True)
                 if "message" in ev:
                     msg = ev["message"]
                     qr = msg.get("quick_reply", {}).get("payload")
